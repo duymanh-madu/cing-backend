@@ -67,6 +67,84 @@ function normalizeExpiry(value) {
   return value;
 }
 
+
+const SAFE_TRANSPORT_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ERR_NETWORK",
+  "ERR_BAD_RESPONSE",
+  "ERR_BAD_REQUEST",
+  "ERR_CANCELED",
+  "CERT_HAS_EXPIRED",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "ERR_TLS_CERT_ALTNAME_INVALID"
+]);
+
+const SAFE_PARSE_ERRORS = new Set([
+  "OA_RAW_RESPONSE_REQUIRED",
+  "OA_RESPONSE_TOO_LARGE",
+  "OA_RESPONSE_INVALID_JSON",
+  "OA_RESPONSE_INVALID_OBJECT"
+]);
+
+function safeHttpStatus(value) {
+  return Number.isInteger(value)
+    && value >= 100 && value <= 599
+    ? value : null;
+}
+
+function safeProviderError(value) {
+  if (
+    typeof value === "string"
+    && /^-?[0-9]{1,6}$/.test(value)
+  ) {
+    value = Number(value);
+  }
+
+  return Number.isSafeInteger(value)
+    && Math.abs(value) <= 999999
+    ? value : null;
+}
+
+function safeFailureBody(raw) {
+  try {
+    const data = parseObject(raw);
+
+    return {
+      bodyShape: "JSON_OBJECT",
+      providerError: safeProviderError(data.error)
+    };
+  } catch (error) {
+    return {
+      bodyShape: SAFE_PARSE_ERRORS.has(error?.message)
+        ? error.message : "UNKNOWN_PARSE_FAILURE",
+      providerError: null
+    };
+  }
+}
+
+function safeDiagnostic(operation, stage, details) {
+  try {
+    console.warn(
+      "[CING OA PROVIDER DIAGNOSTIC] "
+      + JSON.stringify({
+        operation,
+        stage,
+        ...details
+      })
+    );
+  } catch {
+    // Diagnostics must not change credential outcomes.
+  }
+}
+
 function createProviderAdapter({
   http,
   appId,
@@ -81,7 +159,7 @@ function createProviderAdapter({
     throw new Error("OA_PROVIDER_CONFIG_INVALID");
   }
 
-  async function request(config) {
+  async function request(operation, config) {
     let response;
 
     try {
@@ -95,9 +173,14 @@ function createProviderAdapter({
         maxContentLength: 262144,
         maxBodyLength: 16384
       });
-    } catch {
-      // Do not forward Axios error objects:
-      // they may include tokens and secret headers.
+    } catch (error) {
+      safeDiagnostic(operation, "TRANSPORT", {
+        transportCode: SAFE_TRANSPORT_CODES.has(error?.code)
+          ? error.code : "UNCLASSIFIED",
+        httpStatus: safeHttpStatus(error?.response?.status)
+      });
+
+      // Preserve the original fail-closed behavior.
       throw new Error("OA_PROVIDER_TRANSPORT_UNCERTAIN");
     }
 
@@ -106,6 +189,11 @@ function createProviderAdapter({
       || !Number.isInteger(response.status)
       || response.status !== 200
     ) {
+      safeDiagnostic(operation, "HTTP_STATUS", {
+        httpStatus: safeHttpStatus(response?.status),
+        ...safeFailureBody(response?.data)
+      });
+
       throw new Error("OA_PROVIDER_HTTP_UNCERTAIN");
     }
 
@@ -113,7 +201,17 @@ function createProviderAdapter({
       return response.data;
     }
 
-    return parseObject(response.data);
+    try {
+      return parseObject(response.data);
+    } catch (error) {
+      safeDiagnostic(operation, "RESPONSE_PARSE", {
+        httpStatus: 200,
+        parseCode: SAFE_PARSE_ERRORS.has(error?.message)
+          ? error.message : "UNKNOWN_PARSE_FAILURE"
+      });
+
+      throw error;
+    }
   }
 
   async function refresh({ refreshToken }) {
@@ -127,7 +225,7 @@ function createProviderAdapter({
       refresh_token: refreshToken
     });
 
-    const data = await request({
+    const data = await request("REFRESH", {
       method: "POST",
       url: OAUTH_URL,
       data: form.toString(),
@@ -143,6 +241,11 @@ function createProviderAdapter({
       && data.error !== 0
       && data.error !== "0"
     ) {
+      safeDiagnostic("REFRESH", "PROVIDER_REJECTED", {
+        httpStatus: 200,
+        providerError: safeProviderError(data.error)
+      });
+
       return { ok: false };
     }
 
@@ -167,7 +270,7 @@ function createProviderAdapter({
       code_verifier: verifier
     });
 
-    const data = await request({
+    const data = await request("RECONNECT", {
       method: "POST",
       url: OAUTH_URL,
       data: form.toString(),
@@ -183,6 +286,11 @@ function createProviderAdapter({
       && data.error !== 0
       && data.error !== "0"
     ) {
+      safeDiagnostic("RECONNECT", "PROVIDER_REJECTED", {
+        httpStatus: 200,
+        providerError: safeProviderError(data.error)
+      });
+
       return { ok: false };
     }
 
@@ -199,7 +307,7 @@ function createProviderAdapter({
       throw new Error("OA_IDENTITY_INPUT_INVALID");
     }
 
-    const data = await request({
+    const data = await request("IDENTITY", {
       method: "GET",
       url: IDENTITY_URL,
       headers: {
