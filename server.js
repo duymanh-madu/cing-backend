@@ -191,46 +191,6 @@ app.get(
  * =====================================================
  */
 
-app.get(
-  "/payment-health",
-  (
-    req,
-    res
-  ) => {
-
-    return res.json({
-
-      success: true,
-
-      momo: {
-
-        enabled:
-          !!process.env
-            .MOMO_PARTNER_CODE,
-
-        endpoint:
-          process.env
-            .MOMO_ENDPOINT ||
-
-          "https://payment.momo.vn/v2/gateway/api/create",
-
-      },
-
-      webhook: {
-
-        enabled:
-          !!process.env
-            .PAYMENT_WEBHOOK_SECRET,
-
-      },
-
-      timestamp:
-        Date.now(),
-
-    });
-
-  }
-);
 
 /**
  * =====================================================
@@ -779,6 +739,27 @@ async function shutdown(
     isShuttingDown =
       true;
 
+    // Stop scheduling new OA refresh attempts.
+    // Existing unresolved attempts remain durable.
+    let oaDrain;
+
+    try {
+      const {
+        stopZaloTokenRefreshWorker
+      } = require("./services/zalo/zaloTokenRefreshWorker");
+
+      oaDrain = Promise.resolve(
+        stopZaloTokenRefreshWorker()
+      ).catch(() => {
+        logger.error("OA worker drain failed");
+        return false;
+      });
+
+    } catch {
+      logger.error("OA worker stop unavailable");
+      oaDrain = Promise.resolve(false);
+    }
+
     try {
       const {
         stopCingArtilleryShotExecutionProcessorWorker,
@@ -833,7 +814,9 @@ async function shutdown(
      */
 
     server.close(
-      () => {
+      async () => {
+
+        await oaDrain;
 
         logger.info(
           "HTTP server closed"
@@ -868,7 +851,7 @@ async function shutdown(
         process.exit(1);
 
       },
-      10000
+      120000
     );
 
   } catch (

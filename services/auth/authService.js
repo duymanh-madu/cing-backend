@@ -185,12 +185,19 @@ async function loginWithZalo({
 
   // Lấy tên/avatar từ Zalo OA trước khi upsert customer/iPOS.
   // Nếu frontend không trả được getUserInfo, backend vẫn không để user mới bị ghi là "Khách hàng".
-  if (!cleanDisplayName(zaloUser.name) && zaloId) {
+  if (
+    process.env.CING_ZALO_OA_PROFILE_RECOVERY_ENABLED === "true"
+    && !cleanDisplayName(zaloUser.name)
+    && zaloId
+  ) {
     try {
       const { data: cfg } = await require("../../supabase")
         .from("app_configs").select("zalo_oa_access_token").eq("id", 1).single();
       const oaToken = cfg?.zalo_oa_access_token;
-      if (oaToken) {
+      if (
+        oaToken
+        && process.env.CING_ZALO_OA_PROFILE_RECOVERY_ENABLED === "true"
+      ) {
         const profileRes = await fetch(
           `https://openapi.zalo.me/v2.0/oa/getprofile?user_id=${zaloId}`,
           { headers: { access_token: oaToken } }

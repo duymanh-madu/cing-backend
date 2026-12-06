@@ -1,3 +1,5 @@
+const { safeOaLogUrl } = require("../services/zalo/authority-v2/oaLogBoundary.cjs");
+
 const supabase =
   require("../supabase");
 
@@ -36,7 +38,7 @@ module.exports =
               req.method,
 
             endpoint:
-              req.originalUrl,
+              safeOaLogUrl(req),
 
             ip:
               req.ip,

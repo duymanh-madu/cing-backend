@@ -6,6 +6,59 @@ const { sendZaloOAMessage, sendByUID, sendZBS } = require("../services/zaloMessa
 const { sendZBSBroadcast } = require("../services/zaloZBSService");
 const { sendNotification, broadcastNotification } = require("../services/notificationService");
 const axios = require("axios");
+const {createOaDeliveryGuard} = require(
+  "../services/zalo/authority-v2/oaDeliveryGuard.cjs"
+);
+const requireOaDelivery=createOaDeliveryGuard({supabase});
+
+const {
+  parseRecipientScope,
+  applySegmentFilter
+} = require("../services/zalo/authority-v2/recipientAuthority.cjs");
+
+async function resolveOaRecipients(body,limit) {
+  const scope = parseRecipientScope(body);
+
+  if (!scope.ok) {
+    return {ok:false,status:400,code:scope.code};
+  }
+
+  if (scope.mode === "explicit") {
+    return {ok:true,ids:scope.ids};
+  }
+
+  let query = supabase.from("players")
+    .select("user_id")
+    .not("zalo_user_id","is",null);
+
+  query = applySegmentFilter(query,scope.segment);
+
+  const result = await query
+    .order("user_id",{ascending:true})
+    .limit(limit+1);
+
+  if (result.error || !Array.isArray(result.data)) {
+    return {ok:false,status:503,code:"RECIPIENT_LOOKUP_FAILED"};
+  }
+
+  if (result.data.length > limit) {
+    return {ok:false,status:409,code:"RECIPIENT_LIMIT_EXCEEDED"};
+  }
+
+  if (result.data.some(row =>
+    typeof row.user_id !== "string" ||
+    !row.user_id ||
+    row.user_id !== row.user_id.trim()
+  )) {
+    return {ok:false,status:503,code:"RECIPIENT_IDENTITY_INVALID"};
+  }
+
+  return {
+    ok:true,
+    ids:[...new Set(result.data.map(row=>row.user_id))]
+  };
+}
+
 
 const {
   JWT_SECRET,
@@ -23,18 +76,29 @@ function normalizeDisplayUser(p = {}) {
 }
 
 async function sendZaloMessage(zalo_user_id, message) {
+  if (process.env.CING_ZALO_OA_MESSAGE_DELIVERY_ENABLED !== "true") return false;
   try {
     const { data: config } = await supabase.from("app_configs")
       .select("zalo_oa_access_token").eq("id", 1).single();
     const token = config?.zalo_oa_access_token;
     if (!token) return false;
-    await axios.post("https://openapi.zalo.me/v3.0/oa/message/cs", {
-      recipient: { user_id: zalo_user_id },
-      message:   { text: message },
-    }, { headers: { access_token: token } });
-    return true;
+    if (process.env.CING_ZALO_OA_MESSAGE_DELIVERY_ENABLED !== "true") return false;
+    const response = await axios.post(
+      "https://openapi.zalo.me/v3.0/oa/message/cs",
+      {
+        recipient: { user_id: zalo_user_id },
+        message: { text: message },
+      },
+      {
+        headers: { access_token: token },
+        timeout: 12000,
+        maxRedirects: 0
+      }
+    );
+
+    return response.data?.error === 0;
   } catch(e) {
-    console.warn("[CDP] Zalo send failed:", e.message);
+    console.warn("[CDP] Zalo send outcome unknown");
     return false;
   }
 }
@@ -230,26 +294,13 @@ router.post("/send-notification", requireAdmin, async (req, res) => {
 
 
 // POST /admin/cdp/send-zbs - Zalo Broadcast Service
-router.post("/send-zbs", requireAdmin, async (req, res) => {
-  try {
-    const { title, message, user_ids = [] } = req.body;
-    if (!title || !message) return res.status(400).json({ success:false, error:"Thiếu title/message" });
 
-    let follower_ids = [];
-    if (user_ids.length > 0) {
-      // Lấy zalo_user_id từ danh sách user_id
-      const { data: players } = await supabase.from('players')
-        .select('zalo_user_id').in('user_id', user_ids)
-        .not('zalo_user_id', 'is', null);
-      follower_ids = (players||[]).map(p => p.zalo_user_id).filter(Boolean);
-    }
-
-    res.json({ success:true, message:"ZBS đang gửi..." });
-    const result = await sendZBS({ title, message, follower_ids });
-    console.log('[ZBS] Done:', result);
-  } catch(e) {
-    res.status(500).json({ success:false, error:e.message });
-  }
+router.post("/send-zbs",requireAdmin,requireOaDelivery,(req,res)=>{
+  return res.status(410).json({
+    success:false,
+    code:"LEGACY_ZBS_ROUTE_DISABLED",
+    message:"Sử dụng chức năng gửi OA hoặc ZBS Template mới"
+  });
 });
 
 
@@ -278,22 +329,36 @@ router.put("/zbs-templates", requireAdmin, async (req, res) => {
 });
 
 // POST /admin/cdp/send-uid - gửi tin qua UID (Zalo OA CS message)
-router.post("/send-uid", requireAdmin, async (req, res) => {
+router.post("/send-uid", requireAdmin, requireOaDelivery, async (req, res) => {
   try {
     const { segment_key, user_ids = [], title, message, custom_phones = [] } = req.body;
     if (!title || !message) return res.status(400).json({ success:false, error:'Thiếu title/message' });
 
-    let targetUsers = user_ids;
+    const scope = await resolveOaRecipients(req.body,500);
 
-    // Nếu không có user_ids, lấy từ segment
-    if (!targetUsers.length && segment_key) {
-      const { data: players } = await supabase.from('players')
-        .select('user_id').not('zalo_user_id', 'is', null).limit(500);
-      targetUsers = (players||[]).map(p => p.user_id);
+    if (!scope.ok) {
+      return res.status(scope.status).json({
+        success:false,error:scope.code
+      });
     }
-    if (custom_phones.length) targetUsers = [...targetUsers, ...custom_phones];
 
-    res.json({ success:true, message:'Đang gửi UID...' });
+    const targetUsers = scope.ids;
+
+    if (!targetUsers.length) {
+      return res.json({
+        success:true,
+        accepted:false,
+        message:"Không có người nhận phù hợp",
+        sent:0
+      });
+    }
+
+    res.json({
+      success:true,
+      accepted:true,
+      recipient_count:targetUsers.length,
+      message:"Đã tiếp nhận yêu cầu UID, chưa xác nhận gửi thành công"
+    });
 
     let sent=0, failed=0;
     for (const uid of targetUsers) {
@@ -306,40 +371,52 @@ router.post("/send-uid", requireAdmin, async (req, res) => {
     }
     console.log('[UID] Done: sent=' + sent + ' failed=' + failed);
   } catch(e) {
-    res.status(500).json({ success:false, error:e.message });
+    if(res.headersSent){
+      console.warn("[OA DELIVERY] Outcome requires review");
+      return;
+    }
+    return res.status(503).json({
+      success:false,error:"OA_DELIVERY_UNAVAILABLE"
+    });
   }
 });
 
 // POST /admin/cdp/send-zbs-template - gửi ZBS với template
-router.post("/send-zbs-template", requireAdmin, async (req, res) => {
+router.post("/send-zbs-template", requireAdmin, requireOaDelivery, async (req, res) => {
   try {
     const { segment_key, user_ids = [], custom_phones = [],
             template_id, extra_vars = {} } = req.body;
     if (!template_id) return res.status(400).json({ success:false, error:'Thiếu template_id' });
 
-    let targetIds = [...user_ids, ...custom_phones];
+    const scope = await resolveOaRecipients(req.body,500);
 
-    // Lấy từ segment nếu không có user_ids
-    if (!targetIds.length && segment_key) {
-      let query = supabase.from('players').select('user_id').not('zalo_user_id','is',null).limit(2000);
-      if (segment_key === 'vip')         query = query.eq('crm_tier','diamond');
-      if (segment_key === 'partner')     query = query.eq('crm_tier','partner');
-      if (segment_key === 'loyal_partner') query = query.eq('crm_tier','loyal_partner');
-      if (segment_key === 'new_inactive') query = query.eq('crm_spend_weekly',0).gt('crm_orders_alltime',0);
-      if (segment_key === 'inactive_30')  query = query.eq('crm_spend_monthly',0).gt('crm_orders_alltime',0);
-      if (segment_key === 'dormant_90')   query = query.eq('crm_spend_quarterly',0).gt('crm_orders_alltime',0);
-      const { data: players } = await query;
-      targetIds = (players||[]).map(p => p.user_id);
+    if (!scope.ok) {
+      return res.status(scope.status).json({
+        success:false,error:scope.code
+      });
     }
+
+    const targetIds = scope.ids;
 
     if (!targetIds.length) return res.json({ success:true, message:'Không có user nào', sent:0 });
 
-    res.json({ success:true, message:`Đang gửi ZBS đến ${targetIds.length} users...` });
+    res.json({
+      success:true,
+      accepted:true,
+      recipient_count:targetIds.length,
+      message:"Đã tiếp nhận yêu cầu ZBS, chưa xác nhận gửi thành công"
+    });
 
     const result = await sendZBSBroadcast({ user_ids: targetIds, template_id, extra_vars });
     console.log('[ZBS Template] Done:', result);
   } catch(e) {
-    res.status(500).json({ success:false, error:e.message });
+    if(res.headersSent){
+      console.warn("[OA DELIVERY] Outcome requires review");
+      return;
+    }
+    return res.status(503).json({
+      success:false,error:"OA_DELIVERY_UNAVAILABLE"
+    });
   }
 });
 

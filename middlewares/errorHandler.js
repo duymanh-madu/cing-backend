@@ -1,3 +1,5 @@
+const { isOaSensitiveRequest } = require("../services/zalo/authority-v2/oaLogBoundary.cjs");
+
 const AppError =
   require("../utils/AppError");
 
@@ -12,6 +14,23 @@ module.exports = (
   next
 
 ) => {
+
+  if (isOaSensitiveRequest(req)) {
+    console.error("[ZALO OA] Request failed");
+
+    if (res.headersSent) {
+      return next(new Error("OA_REQUEST_FAILED"));
+    }
+
+    res.set("Cache-Control", "no-store");
+    res.set("Referrer-Policy", "no-referrer");
+
+    return res.status(500).json({
+      success: false,
+      code: "OA_REQUEST_FAILED",
+      message: "Unable to complete Zalo OA request"
+    });
+  }
 
   console.error({
 

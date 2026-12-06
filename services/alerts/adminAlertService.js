@@ -73,10 +73,12 @@ async function sendAdminAlert({ title, message, source = "system" }) {
 
     // Gửi Zalo OA cho từng admin (nếu token hợp lệ)
     for (const phone of ADMIN_PHONES) {
+      if (process.env.CING_ZALO_OA_MESSAGE_DELIVERY_ENABLED !== "true") break;
       try {
         const { data: player } = await supabase.from("players")
           .select("zalo_user_id").eq("user_id", phone).single();
         if (!player?.zalo_user_id) continue;
+        if (process.env.CING_ZALO_OA_MESSAGE_DELIVERY_ENABLED !== "true") break;
 
         const r = await sendZaloOAMessage({
           zalo_user_id: player.zalo_user_id,

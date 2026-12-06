@@ -11,6 +11,22 @@ const {
   "./adminAuthRoutes"
 );
 
+const {
+  getRuntime: getOaRuntime
+} = require("../services/zalo/authority-v2/zaloOaRuntimeV2.cjs");
+
+const {
+  createOaAdminGuard
+} = require("../services/zalo/authority-v2/zaloOaAdminGuardV2.cjs");
+
+const {createOaDeliveryGuard} = require(
+  "../services/zalo/authority-v2/oaDeliveryGuard.cjs"
+);
+const requireOaDelivery=createOaDeliveryGuard({supabase});
+
+const oaAdminGuard = createOaAdminGuard({supabase});
+const requireOaSuperAdmin = oaAdminGuard.middleware;
+
 const APP_ID     = process.env.ZALO_APP_ID;
 const APP_SECRET = process.env.ZALO_APP_SECRET;
 
@@ -70,8 +86,19 @@ router.get("/zalo_verifierU8VZ5vBvLGrmZyGXZuTg70Mkno3fs1P_CpOu.html", (req, res)
 router.post(
   "/oa-connect/start",
   verifyAdmin,
+  requireOaSuperAdmin,
   async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.set("Referrer-Policy", "no-referrer");
+
     try {
+      if (!getOaRuntime().enabled()) {
+        return res.status(503).json({
+          success: false,
+          message: "OA authority disabled"
+        });
+      }
+
       if (!APP_ID || !APP_SECRET) {
         return res
           .status(503)
@@ -99,6 +126,22 @@ router.post(
           });
       }
 
+      const recoveryEvidenceRef =
+        req.body?.recovery_evidence_ref ?? null;
+
+      if (
+        recoveryEvidenceRef !== null
+        && (
+          typeof recoveryEvidenceRef !== "string"
+          || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(recoveryEvidenceRef)
+        )
+      ) {
+        return res.status(400).json({
+          success: false,
+          code: "INVALID_RECOVERY_REFERENCE"
+        });
+      }
+
       const {
         verifier,
         challenge,
@@ -115,6 +158,8 @@ router.post(
           verifier,
           callback_url:
             callbackUrl,
+          initiator_admin_id: String(req.admin.id),
+          recovery_evidence_ref: recoveryEvidenceRef,
           created_at:
             new Date()
               .toISOString(),
@@ -156,10 +201,7 @@ router.post(
         },
       });
     } catch (error) {
-      console.error(
-        "[ZALO OA] PKCE start failed:",
-        error.message
-      );
+      console.error("[ZALO OA] PKCE start failed");
 
       res
         .status(500)
@@ -173,349 +215,204 @@ router.post(
 );
 
 // GET /api/zalo/oa-callback
+
 router.get("/oa-callback", async (req, res) => {
-  const code =
-    String(
-      req.query.code
-      || ""
-    ).trim();
+  res.set("Cache-Control", "no-store");
+  res.set("Referrer-Policy", "no-referrer");
 
-  const state =
-    String(
-      req.query.state
-      || ""
-    ).trim();
+  const runtime = getOaRuntime();
 
-  if (!code) {
-    return res
-      .status(400)
-      .send(
-        "Missing code"
-      );
+  if (!runtime.enabled()) {
+    return res.status(503).send("OA authority disabled");
   }
 
-  if (!state) {
-    return res
-      .status(400)
-      .send(
-        "Missing state"
-      );
-  }
+  const { code, state } = req.query;
 
-  const key =
-    oauthStateKey(state);
+  if (
+    typeof code !== "string"
+    || !code.trim()
+    || code.length > 8192
+    || typeof state !== "string"
+    || !/^[A-Za-z0-9_-]{32}$/.test(state)
+  ) {
+    return res.status(400).send("Invalid authorization callback");
+  }
 
   try {
-    const pendingRaw =
-      await redis.get(key);
+    // Atomic consumption. No separate GET/DEL race.
+    const pendingRaw = await redis.eval(
+      "local v=redis.call('GET',KEYS[1]); if v then redis.call('DEL',KEYS[1]); end; return v",
+      1,
+      oauthStateKey(state)
+    );
 
     if (!pendingRaw) {
-      return res
-        .status(400)
-        .send(
-          "Authorization state expired or already used"
-        );
+      return res.status(400).send(
+        "Authorization expired or already consumed"
+      );
     }
-
-    /*
-     * Consume before exchange so the same state/code-verifier
-     * cannot be replayed.
-     */
-    await redis.del(key);
 
     let pending;
 
     try {
-      pending =
-        JSON.parse(
-          pendingRaw
-        );
+      pending = JSON.parse(pendingRaw);
     } catch {
-      return res
-        .status(400)
-        .send(
-          "Invalid authorization state"
-        );
+      return res.status(400).send(
+        "Invalid authorization state"
+      );
     }
 
-    const codeVerifier =
-      String(
-        pending?.verifier
-        || ""
-      );
-
-    if (!codeVerifier) {
-      return res
-        .status(400)
-        .send(
-          "Missing PKCE verifier"
-        );
-    }
-
-    const form =
-      new URLSearchParams({
-        app_id:
-          APP_ID,
-        code,
-        grant_type:
-          "authorization_code",
-        code_verifier:
-          codeVerifier,
-      });
-
-    console.log(
-      "[ZALO OA] Exchanging authorization code"
-    );
-
-    const result =
-      await axios.post(
-        "https://oauth.zaloapp.com/v4/oa/access_token",
-        form,
-        {
-          headers: {
-            secret_key:
-              APP_SECRET,
-            "Content-Type":
-              "application/x-www-form-urlencoded",
-          },
-        }
-      );
-
-    const body =
-      result.data
-      || {};
+    const createdAt = Date.parse(pending?.created_at);
 
     if (
-      body.error
-      &&
-      body.error !== 0
+      !Number.isFinite(createdAt)
+      || createdAt > Date.now()
+      || Date.now() - createdAt > OA_CONNECT_TTL_SECONDS * 1000
+      || pending.callback_url !== String(
+        process.env.ZALO_OA_CALLBACK_URL || ""
+      ).trim()
+      || typeof pending.verifier !== "string"
+      || !/^[A-Za-z0-9_-]{43}$/.test(pending.verifier)
     ) {
-      console.error(
-        "[ZALO OA] Authorization exchange rejected:",
-        body.error_name
-        || body.error
-      );
-
-      return res
-        .status(502)
-        .send(
-          "Zalo authorization exchange failed"
-        );
-    }
-
-    const accessToken =
-      String(
-        body.access_token
-        || ""
-      );
-
-    const refreshToken =
-      String(
-        body.refresh_token
-        || ""
-      );
-
-    if (
-      !accessToken
-      ||
-      !refreshToken
-    ) {
-      return res
-        .status(502)
-        .send(
-          "Zalo did not return a complete credential pair"
-        );
-    }
-
-    /*
-     * Verify the freshly issued access token belongs to a usable OA
-     * before replacing the Production credential pair.
-     */
-    const oaResponse =
-      await axios.get(
-        "https://openapi.zalo.me/v2.0/oa/getoa",
-        {
-          headers: {
-            access_token:
-              accessToken,
-          },
-        }
-      );
-
-    const oaBody =
-      oaResponse.data
-      || {};
-
-    if (
-      oaBody.error !== 0
-      ||
-      !oaBody.data
-    ) {
-      return res
-        .status(502)
-        .send(
-          "Zalo OA credential validation failed"
-        );
-    }
-
-    const expiresIn =
-      Number(
-        body.expires_in
-      );
-
-    const expiry =
-      Number.isFinite(
-        expiresIn
-      )
-      &&
-      expiresIn > 0
-        ? new Date(
-            Date.now()
-            +
-            expiresIn * 1000
-          ).toISOString()
-        : null;
-
-    const {
-      data: updated,
-      error: updateError,
-    } =
-      await supabase
-        .from(
-          "app_configs"
-        )
-        .update({
-          zalo_oa_access_token:
-            accessToken,
-          zalo_oa_refresh_token:
-            refreshToken,
-          zalo_oa_token_expiry:
-            expiry,
-        })
-        .eq(
-          "id",
-          1
-        )
-        .select(
-          "id"
-        )
-        .single();
-
-    if (
-      updateError
-      ||
-      !updated?.id
-    ) {
-      throw new Error(
-        updateError?.message
-        ||
-        "Credential persistence failed"
+      return res.status(400).send(
+        "Invalid authorization context"
       );
     }
 
-    console.log(
-      "[ZALO OA] PKCE credential pair saved"
+    const currentAdmin = await oaAdminGuard.lookup(
+      pending.initiator_admin_id
     );
 
-    res.send(
-      "<h2>✅ Kết nối Zalo OA thành công. Bạn có thể đóng tab này.</h2>"
-    );
-  } catch (error) {
-    console.error(
-      "[ZALO OA] Callback failed:",
-      error.message
+    if (!currentAdmin.allowed) {
+      return res.status(currentAdmin.status).send(
+        "OA administrator authorization is no longer valid"
+      );
+    }
+
+    const result = await runtime.reconnect({
+      code,
+      verifier: pending.verifier,
+      recoveryEvidenceRef:
+        pending.recovery_evidence_ref ?? null
+    });
+
+    if (result.status === "RECONNECTED") {
+      return res.send(
+        "<h2>Kết nối Zalo OA thành công. Bạn có thể đóng tab này.</h2>"
+      );
+    }
+
+    return res.status(409).send(
+      "Không thể hoàn tất kết nối OA. Kiểm tra trạng thái quản trị."
     );
 
-    res
-      .status(500)
-      .send(
-        "❌ Không thể hoàn tất kết nối Zalo OA"
-      );
+  } catch {
+    console.error("[ZALO OA V2] callback failed");
+
+    return res.status(500).send(
+      "Không thể hoàn tất kết nối Zalo OA"
+    );
   }
 });
 
 // POST /api/zalo/send-message
-router.post("/send-message", verifyAdmin, async (req, res) => {
+router.post("/send-message", verifyAdmin, requireOaDelivery, async (req, res) => {
   try {
     const { user_id, message } = req.body;
-    const { data: config } = await supabase.from("app_configs")
+    if(
+      typeof user_id!=="string" ||
+      !user_id ||
+      user_id!==user_id.trim() ||
+      user_id.length>128 ||
+      typeof message!=="string" ||
+      !message.trim()
+    ){
+      return res.status(400).json({
+        success:false,error:"INVALID_OA_MESSAGE"
+      });
+    }
+    const { data: config,error:configError } = await supabase.from("app_configs")
       .select("zalo_oa_access_token").eq("id", 1).single();
+    if(configError){
+      return res.status(503).json({
+        success:false,error:"OA_TOKEN_READ_FAILED"
+      });
+    }
     const token = config?.zalo_oa_access_token;
     if (!token) return res.status(400).json({ success: false, error: "Chưa kết nối Zalo OA" });
+
+    if (process.env.CING_ZALO_OA_MESSAGE_DELIVERY_ENABLED !== "true") {
+      return res.status(503).json({
+        success:false,
+        code:"OA_MESSAGE_DELIVERY_DISABLED"
+      });
+    }
 
     const result = await axios.post("https://openapi.zalo.me/v3.0/oa/message/cs", {
       recipient: { user_id },
       message:   { text: message },
-    }, { headers: { access_token: token } });
+    }, {
+      headers: { access_token: token },
+      timeout: 12000,
+      maxRedirects: 0
+    });
+
+    if (result.data?.error !== 0) {
+      return res.status(502).json({
+        success: false,
+        error: "ZALO_OA_MESSAGE_NOT_CONFIRMED"
+      });
+    }
 
     res.json({ success: true, data: result.data });
   } catch(err) {
-    res.status(500).json({ success: false, error: err.response?.data || err.message });
+    res.status(502).json({
+      success: false,
+      error: "ZALO_OA_MESSAGE_OUTCOME_UNKNOWN"
+    });
   }
 });
 
 // Auto-refresh token — dùng bởi cron job và /refresh-token route
+
 async function refreshZaloToken() {
-  try {
-    const { data: config } = await supabase.from("app_configs")
-      .select("zalo_oa_refresh_token").eq("id", 1).single();
-
-    const refresh_token =
-      config?.zalo_oa_refresh_token;
-
-    if (!refresh_token) {
-      throw new Error(
-        "No database Zalo OA refresh token"
-      );
-    }
-
-    const result = await axios.post("https://oauth.zaloapp.com/v4/oa/access_token", null, {
-      headers: { secret_key: process.env.ZALO_APP_SECRET },
-      params: {
-        app_id:        process.env.ZALO_APP_ID,
-        grant_type:    "refresh_token",
-        refresh_token,
-      }
-    });
-
-    console.log(
-      "[ZALO OA] Refresh response received"
-    );
-
-    // Zalo trả HTTP 200 nhưng body có error — phải check
-    if (result.data.error && result.data.error !== 0) {
-      console.error("[ZALO OA] Refresh error from Zalo:", result.data.error_name, result.data.error_description);
-      return null;
-    }
-
-    const { access_token, refresh_token: new_refresh, expires_in } = result.data;
-    if (!access_token) {
-      console.error("[ZALO OA] No access_token in response");
-      return null;
-    }
-
-    await supabase.from("app_configs").update({
-      zalo_oa_access_token:  access_token,
-      zalo_oa_refresh_token: new_refresh || refresh_token,
-      zalo_oa_token_expiry:  expires_in ? new Date(Date.now() + Number(expires_in) * 1000).toISOString() : null,
-    }).eq("id", 1);
-
-    console.log("[ZALO OA] Token refreshed successfully");
-    return access_token;
-  } catch(err) {
-    console.error(
-      "[ZALO OA] Refresh failed:",
-      err.message
-    );
-    return null;
-  }
+  return getOaRuntime().refreshIfDue();
 }
 
-// GET /api/zalo/refresh-token
 router.get("/refresh-token", verifyAdmin, async (req, res) => {
-  const token = await refreshZaloToken();
-  if (token) res.json({ success: true, message: "Token refreshed" });
-  else res.status(500).json({ success: false, error: "Refresh failed" });
+  res.set("Cache-Control", "no-store");
+
+  return res.status(405).json({
+    success: false,
+    message: "Use POST for OA credential refresh"
+  });
+});
+
+router.post("/refresh-token", verifyAdmin, requireOaSuperAdmin, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+
+  const result = await refreshZaloToken();
+
+  const success = [
+    "REFRESHED",
+    "NOT_DUE"
+  ].includes(result.status);
+
+  return res.status(success ? 200 : 409).json({
+    success,
+    status: result.status
+  });
+});
+
+router.get("/oa-status", verifyAdmin, requireOaSuperAdmin, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+
+  const health = await getOaRuntime().health();
+
+  return res.json({
+    success: true,
+    data: health
+  });
 });
 
 // POST /api/zalo/oa-webhook

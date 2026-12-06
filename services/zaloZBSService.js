@@ -1,12 +1,14 @@
 const axios   = require('axios');
+const { randomUUID } = require("node:crypto");
 const supabase = require('../supabase');
 
 // Zalo Notification Service (ZNS) template API endpoint
 const ZBS_API = 'https://business.openapi.zalo.me/message/template';
 
 async function getZaloToken() {
-  const { data } = await supabase.from('app_configs')
+  const { data, error } = await supabase.from('app_configs')
     .select('zalo_oa_access_token').eq('id', 1).single();
+  if (error) throw new Error("OA_TOKEN_READ_FAILED");
   return data?.zalo_oa_access_token;
 }
 
@@ -14,23 +16,49 @@ async function getZaloToken() {
  * Gửi ZNS template message đến 1 user qua số điện thoại
  * phone format: 84xxxxxxxxx
  */
-async function sendZBSMessage({ phone, template_id, template_data }) {
-  try {
-    const token = await getZaloToken();
-    if (!token) throw new Error('No Zalo OA token');
 
-    const res = await axios.post(ZBS_API, {
+async function sendZBSMessage({phone,template_id,template_data}) {
+  if (process.env.CING_ZALO_OA_MESSAGE_DELIVERY_ENABLED !== "true") {
+    return {success:false,error:"OA_MESSAGE_DELIVERY_DISABLED"};
+  }
+
+  if(typeof phone!=="string" || !/^84[0-9]{9}$/.test(phone)){
+    return {success:false,error:"INVALID_ZBS_PHONE"};
+  }
+
+  try {
+    const token=await getZaloToken();
+    if(!token){
+      return {success:false,error:"OA_TOKEN_UNAVAILABLE"};
+    }
+
+    if (process.env.CING_ZALO_OA_MESSAGE_DELIVERY_ENABLED !== "true") {
+      return {success:false,error:"OA_MESSAGE_DELIVERY_DISABLED"};
+    }
+
+    const res=await axios.post(ZBS_API,{
       phone,
       template_id,
       template_data,
-      tracking_id: `ZBS_${Date.now()}`,
-    }, { headers: { access_token: token, 'Content-Type': 'application/json' } });
+      tracking_id:"ZBS_"+randomUUID()
+    },{
+      headers:{
+        access_token:token,
+        "Content-Type":"application/json"
+      },
+      timeout:12000,
+      maxRedirects:0
+    });
 
-    console.log('[ZBS] API response:', JSON.stringify(res.data));
-    return { success: res.data?.error === 0, data: res.data };
-  } catch(e) {
-    console.error('[ZBS] API error:', e.response?.data || e.message);
-    return { success: false, error: e.response?.data || e.message };
+    return res.data?.error===0
+      ? {success:true}
+      : {success:false,error:"ZBS_NOT_CONFIRMED"};
+
+  } catch {
+    return {
+      success:false,
+      error:"ZBS_OUTCOME_UNKNOWN"
+    };
   }
 }
 
@@ -39,25 +67,96 @@ async function sendZBSMessage({ phone, template_id, template_data }) {
  * Tự động map biến từ player data
  */
 async function sendZBSBroadcast({ user_ids, template_id, extra_vars = {}, store_name = 'Cing Hu Tang Kinh Bắc' }) {
-  // Lấy thông tin users
-  const { data: players, error: qErr } = await supabase.from('players')
-    .select('user_id, zalo_name, zalo_user_id, crm_tier, total_points, crm_spend_alltime, crm_orders_alltime, first_activated_at, crm_synced_at')
-    .in('user_id', user_ids)
-    .not('zalo_user_id', 'is', null);
-  if (qErr) console.error('[ZBS] Query error:', qErr.message);
+  if (process.env.CING_ZALO_OA_MESSAGE_DELIVERY_ENABLED !== "true") {
+    return {success:false,error:"OA_MESSAGE_DELIVERY_DISABLED",sent:0,failed:0};
+  }
 
-  console.log('[ZBS] Query user_ids:', user_ids, 'Found:', players?.length, 'players:', players?.map(p=>({uid:p.user_id,zid:p.zalo_user_id})));
-  if (!players?.length) return { success: true, sent: 0, failed: 0, message: 'Không có user có zalo_user_id' };
 
-  // Lấy birthday từ customers table (players không có cột này)
-  const birthdayMap = new Map();
-  try {
-    const { data: customers } = await supabase.from('customers')
-      .select('phone, birthday')
-      .in('phone', user_ids)
-      .not('birthday', 'is', null);
-    for (const c of (customers || [])) birthdayMap.set(c.phone, c.birthday);
-  } catch(e) { console.warn('[ZBS] Birthday lookup failed:', e.message); }
+  const invalid=code=>({
+    success:false,sent:0,failed:0,error:code
+  });
+
+  if (
+    !Array.isArray(user_ids) ||
+    !user_ids.length ||
+    user_ids.length>500 ||
+    user_ids.some(id=>
+      typeof id!=="string" ||
+      !/^0[0-9]{9}$/.test(id)
+    )
+  ) {
+    return invalid("INVALID_ZBS_RECIPIENT_LIST");
+  }
+
+  const protectedFields=new Set([
+    "customer_name","customer_phone","membership_type",
+    "membership_point","membership_point_amount",
+    "membership_payment_amount","visit_times","store_name",
+    "first_visit","last_visit","birthday","birth_month",
+    "__proto__","constructor","prototype"
+  ]);
+
+  if(
+    !extra_vars ||
+    typeof extra_vars!=="object" ||
+    Array.isArray(extra_vars) ||
+    Object.keys(extra_vars).some(key=>
+      protectedFields.has(key)
+    )
+  ){
+    return invalid("INVALID_ZBS_EXTRA_VARS");
+  }
+
+  const requested=new Set(user_ids);
+  user_ids=[...requested];
+
+  const {data:players,error:qErr}=await supabase
+    .from("players")
+    .select("user_id, zalo_name, zalo_user_id, crm_tier, total_points, crm_spend_alltime, crm_orders_alltime, first_activated_at, crm_synced_at")
+    .in("user_id",user_ids)
+    .not("zalo_user_id","is",null);
+
+  if(qErr || !Array.isArray(players)){
+    return invalid("ZBS_RECIPIENT_LOOKUP_FAILED");
+  }
+
+  const seen=new Set();
+
+  for(const p of players){
+    if(
+      !requested.has(p?.user_id) ||
+      seen.has(p.user_id) ||
+      typeof p.zalo_user_id!=="string" ||
+      !p.zalo_user_id
+    ){
+      return invalid("ZBS_RECIPIENT_IDENTITY_CONFLICT");
+    }
+
+    seen.add(p.user_id);
+  }
+
+  if(seen.size!==requested.size){
+    return invalid("ZBS_RECIPIENT_NOT_RESOLVED");
+  }
+
+  const birthdayMap=new Map();
+
+  const {data:customers,error:cErr}=await supabase
+    .from("customers")
+    .select("phone,birthday")
+    .in("phone",user_ids)
+    .not("birthday","is",null);
+
+  if(cErr || !Array.isArray(customers)){
+    return invalid("ZBS_CUSTOMER_LOOKUP_FAILED");
+  }
+
+  for(const c of customers){
+    if(!requested.has(c.phone) || birthdayMap.has(c.phone)){
+      return invalid("ZBS_CUSTOMER_IDENTITY_CONFLICT");
+    }
+    birthdayMap.set(c.phone,c.birthday);
+  }
 
   const TIER_NAMES = {
     member: 'Thành Viên', loyal: 'Hội Viên Thân Thiết',
@@ -94,13 +193,13 @@ async function sendZBSBroadcast({ user_ids, template_id, extra_vars = {}, store_
     });
 
     if (result.success) sent++;
-    else { failed++; errors.push({ user: p.user_id, error: result.error }); }
+    else { failed++; errors.push(result.error); }
 
     // Rate limit - Zalo giới hạn gửi
     await new Promise(r => setTimeout(r, 200));
   }
 
-  return { success: true, sent, failed, errors: errors.slice(0, 5) };
+  return { success: failed===0, sent, failed, errors: errors.slice(0,5) };
 }
 
 module.exports = { sendZBSMessage, sendZBSBroadcast };

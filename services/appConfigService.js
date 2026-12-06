@@ -71,6 +71,27 @@ async function updateAppConfig({
   payload,
 }) {
 
+  const protectedOaKeys = [
+    "zalo_oa_access_token",
+    "zalo_oa_refresh_token",
+    "zalo_oa_token_expiry"
+  ];
+
+  if (
+    payload
+    && protectedOaKeys.some(key =>
+      Object.prototype.hasOwnProperty.call(payload, key)
+    )
+  ) {
+    const error = new Error(
+      "OA credentials require dedicated authority"
+    );
+
+    error.statusCode = 409;
+    throw error;
+  }
+
+
   /*
    * REVIVAL CHALLENGE AUTHORITY:
    * Daily Challenge configuration must be
@@ -136,7 +157,15 @@ async function updateAppConfig({
 
   }
 
-  return data;
+  if (!data) return data;
+
+  const {
+    zalo_oa_access_token: _privateOaAccess,
+    zalo_oa_refresh_token: _privateOaRefresh,
+    ...safeConfig
+  } = data;
+
+  return safeConfig;
 
 }
 

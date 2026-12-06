@@ -1,3 +1,5 @@
+const { safeOaLogUrl } = require("../../zalo/authority-v2/oaLogBoundary.cjs");
+
 const logger =
   require("./logger");
 
@@ -26,7 +28,7 @@ function requestLogger(
             req.method,
 
           url:
-            req.originalUrl,
+            safeOaLogUrl(req),
 
           status:
             res.statusCode,

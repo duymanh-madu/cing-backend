@@ -1,24 +1,82 @@
-const { refreshZaloToken } = require("../../routes/zaloOaRoutes");
+"use strict";
 
-const REFRESH_INTERVAL_MS = 20 * 60 * 60 * 1000; // 20 giờ
+const {
+  getRuntime
+} = require("./authority-v2/zaloOaRuntimeV2.cjs");
+
+const {
+  createOaScheduler,
+  INTERVAL_MS
+} = require("./authority-v2/zaloOaSchedulerV2.cjs");
+
+const {
+  registerScheduler,
+  markSchedulerStarted,
+  markSchedulerSuccess,
+  markSchedulerError
+} = require("../scheduler/schedulerHealthService");
+
+const KEY = "zalo_oa_token_refresh";
+
+let worker;
 
 function startZaloTokenRefreshWorker() {
-  console.log("[ZALO TOKEN] Auto-refresh worker started, interval: 20h");
+  if (worker) {
+    return false;
+  }
 
-  // Refresh ngay lúc khởi động (phòng trường hợp token gần hết hạn)
-  setTimeout(() => {
-    refreshZaloToken().then(token => {
-      if (token) console.log("[ZALO TOKEN] Initial refresh OK");
-      else console.warn("[ZALO TOKEN] Initial refresh failed");
-    }).catch(e => console.warn("[ZALO TOKEN] Initial refresh error:", e.message));
-  }, 30 * 1000);
+  const runtime = getRuntime();
 
-  setInterval(() => {
-    refreshZaloToken().then(token => {
-      if (token) console.log("[ZALO TOKEN] Auto-refresh OK");
-      else console.warn("[ZALO TOKEN] Auto-refresh failed");
-    }).catch(e => console.warn("[ZALO TOKEN] Auto-refresh error:", e.message));
-  }, REFRESH_INTERVAL_MS);
+  if (
+    !runtime.enabled()
+    || process.env.CING_ZALO_OA_REFRESH_ENABLED !== "true"
+  ) {
+    console.log("[ZALO TOKEN V2] disabled");
+    return false;
+  }
+
+  registerScheduler({
+    key: KEY,
+    name: "Zalo OA Token Refresh V2",
+    interval_ms: INTERVAL_MS,
+    type: "worker"
+  });
+
+  worker = createOaScheduler({
+    authority: {
+      refreshIfDue: async () => {
+        markSchedulerStarted(KEY);
+        return runtime.refreshIfDue();
+      }
+    },
+
+    onResult(result) {
+      if (
+        result.status === "REFRESHED"
+        || result.status === "NOT_DUE"
+      ) {
+        markSchedulerSuccess(KEY, result);
+      } else {
+        markSchedulerError(KEY, result.status);
+      }
+
+      console.log("[ZALO TOKEN V2]", result.status);
+    }
+  });
+
+  worker.start();
+
+  return true;
 }
 
-module.exports = { startZaloTokenRefreshWorker };
+async function stopZaloTokenRefreshWorker() {
+  if (worker) {
+    await worker.stop();
+    worker = null;
+  }
+}
+
+module.exports = {
+  startZaloTokenRefreshWorker,
+  stopZaloTokenRefreshWorker
+};

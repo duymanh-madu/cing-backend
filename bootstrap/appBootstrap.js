@@ -130,7 +130,11 @@ function createApp() {
    */
 
   app.use(
-    morgan("dev")
+    morgan("dev", {
+      skip: require(
+        "../services/zalo/authority-v2/oaLogBoundary.cjs"
+      ).isOaSensitiveRequest
+    })
   );
 
   app.use(
@@ -235,6 +239,47 @@ function createApp() {
 
         app:
           "CING HU TANG BACKEND",
+
+        timestamp:
+          Date.now(),
+
+      });
+
+    }
+  );
+
+  app.get(
+    "/payment-health",
+    (
+      req,
+      res
+    ) => {
+
+      return res.json({
+
+        success: true,
+
+        momo: {
+
+          enabled:
+            !!process.env
+              .MOMO_PARTNER_CODE,
+
+          endpoint:
+            process.env
+              .MOMO_ENDPOINT ||
+
+            "https://payment.momo.vn/v2/gateway/api/create",
+
+        },
+
+        webhook: {
+
+          enabled:
+            !!process.env
+              .PAYMENT_WEBHOOK_SECRET,
+
+        },
 
         timestamp:
           Date.now(),
