@@ -1,4 +1,5 @@
 "use strict";
+const { recoveryTime } = require("./cingKdsRecoveryReadEvidenceV1");
 
 // Pure report and alert candidate generation.
 // Server-authorized data only.
@@ -104,6 +105,7 @@ function buildPerformanceReport({
   const seen = new Set();
   const branches = new Map();
   const history = [];
+  const recoveredHistory = [];
   const activeAlerts = [];
 
   for (const order of orders) {
@@ -150,6 +152,8 @@ function buildPerformanceReport({
     const cupIds = new Set();
     let remaining = 0;
     let completedAt = started;
+    let recoveredCount = 0;
+    let latestRecovery = null;
 
     for (const cup of order.cups) {
       const cupId = String(cup.id ?? "").trim();
@@ -160,6 +164,12 @@ function buildPerformanceReport({
 
       cupIds.add(cupId);
 
+      const recoveredAt = recoveryTime(cup, started, current, timestamp);
+      if (recoveredAt !== null) {
+        recoveredCount++;
+        latestRecovery = Math.max(latestRecovery ?? recoveredAt, recoveredAt);
+        continue;
+      }
       if (cup.status === "served") {
         const servedAt = timestamp(cup.served_at);
 
@@ -200,6 +210,7 @@ function buildPerformanceReport({
         pos_parent: String(order.pos_parent),
         pos_id: String(order.pos_id),
         completed_orders: 0,
+        recovered_completed_orders: 0,
         active_orders: 0,
         overdue_active_orders: 0,
         completed_over_sla: 0,
@@ -209,7 +220,16 @@ function buildPerformanceReport({
 
     const branch = branches.get(key);
 
-    if (completed) {
+    if (completed && recoveredCount > 0) {
+      branch.recovered_completed_orders++;
+      // Unknown historical duration is not a sample and never passes a duration filter.
+      if (durationMin === null && durationMax === null) recoveredHistory.push({
+        order_id:id,pos_parent:branch.pos_parent,pos_id:branch.pos_id,started_at:order.started_at,
+        recovery_recorded_at:new Date(latestRecovery).toISOString(),duration_minutes:null,
+        sla_severity:null,cup_count:order.cups.length,recovered_cup_count:recoveredCount,
+        completion_basis:"historical_recovery"
+      });
+    } else if (completed) {
       branch.completed_orders++;
       branch.durations.push(elapsed);
 
@@ -272,6 +292,8 @@ function buildPerformanceReport({
       pos_parent: b.pos_parent,
       pos_id: b.pos_id,
       completed_orders: b.completed_orders,
+      recovered_completed_orders: b.recovered_completed_orders,
+      total_completed_orders: b.completed_orders + b.recovered_completed_orders,
       active_orders: b.active_orders,
       overdue_active_orders:
         b.overdue_active_orders,
@@ -304,6 +326,7 @@ function buildPerformanceReport({
   return {
     branches: summaries,
     completed_history: history,
+    recovered_history: recoveredHistory.sort((a,b)=>b.recovery_recorded_at.localeCompare(a.recovery_recorded_at) || a.order_id.localeCompare(b.order_id)),
     active_alert_candidates: activeAlerts
   };
 }

@@ -4,7 +4,7 @@ const {createFabiC03HttpClientV1}=require("./cingKdsFabiC03HttpClientV1");
 const {createFabiC04HttpClientV1}=require("./cingKdsFabiC04HttpClientV1");
 const {projectC04OrdersV1}=require("./cingKdsC04OrderProjectionV1");
 function fail(code){throw Object.assign(new Error(code),{code});}
-function createC04OrderSourceV1({requestFn,authProvider,appAccessTokenProvider,maxPages=20}={}){
+function createC04OrderSourceV1({requestFn,authProvider,appAccessTokenProvider,maxPages=20,cancelApproval=null}={}){
  if(typeof requestFn!=="function"||!Number.isSafeInteger(maxPages)||maxPages<2||maxPages>100)fail("KDS_PAID_SOURCE_CONFIG_INVALID");
  return async function collect({scope,branch,fromMs,toMs,knownTransactions=[],openTransactions,deadlineAt=Date.now()+40000,signal}={}){
   if(!Number.isSafeInteger(fromMs)||!Number.isSafeInteger(toMs)||fromMs<0||toMs<fromMs)fail("KDS_PAID_WINDOW_INVALID");
@@ -49,7 +49,7 @@ function createC04OrderSourceV1({requestFn,authProvider,appAccessTokenProvider,m
   if(historyFrom<fromMs)logs=(await collectVietnamDayPagesV1(Math.max(0,historyFrom-60000),toMs,pages,async (start_date,end_date,page)=>(await c04.getSaleChangeLog({...scope,start_date,end_date,page})).rows))
    .filter(row=>targets.has(row.tran_id||row.change_data?.tran_id));
   cycle.check();
-  const result=projectC04OrdersV1({sales,logs,scope,branch,knownTransactions,openTransactions,deadlineAt});
+  const result=projectC04OrdersV1({sales,logs,scope,branch,knownTransactions,openTransactions,deadlineAt,cancelApproval,c03Complete});
   cycle.check();
   const metrics=cycle.metrics();
   return {...result,requests:metrics.requests,source_metrics:metrics,c04_pages_exhausted:true,c03_pages_exhausted:c03Complete,...(c03Error?{c03_error_code:c03Error}: {})};

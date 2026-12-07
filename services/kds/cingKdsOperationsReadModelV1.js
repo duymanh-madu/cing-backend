@@ -1,4 +1,5 @@
 "use strict";
+const { recoveryTime } = require("./cingKdsRecoveryReadEvidenceV1");
 
 // Pure read model: no database mutation, no event emission.
 // Input is a trusted, authorized server-side projection.
@@ -55,6 +56,7 @@ function buildOperationsReadModel({
 
   const queue = [];
   const history = [];
+  const recoveredHistory = [];
   const groupCounts = new Map();
   const seenOrders = new Set();
   const seenCups = new Set();
@@ -103,6 +105,8 @@ function buildOperationsReadModel({
     let servedCount = 0;
     let lastServed = started;
     let hasUnserved = false;
+    let recoveredCount = 0;
+    let latestRecovery = null;
 
     for (const cup of order.cups) {
       const cupId = String(cup.id || "");
@@ -122,6 +126,13 @@ function buildOperationsReadModel({
         throw new Error("KDS_INVALID_CUP_STATUS");
       }
 
+      const recoveredAt = recoveryTime(cup, started, currentTime, v => epoch(v, "RECOVERY_RECORDED_AT"));
+      if (recoveredAt !== null) {
+        servedCount++;
+        recoveredCount++;
+        latestRecovery = Math.max(latestRecovery ?? recoveredAt, recoveredAt);
+        continue;
+      }
       if (status === "served") {
         const servedAt = epoch(
           cup.served_at, "SERVED_AT"
@@ -181,6 +192,13 @@ function buildOperationsReadModel({
     }
 
     if (!hasUnserved && servedCount === order.cups.length) {
+      if (recoveredCount > 0) {
+        recoveredHistory.push({order_id:orderId,pos_id:branchId,tran_no:String(order.tran_no || ""),
+          started_at:order.started_at,recovery_recorded_at:new Date(latestRecovery).toISOString(),
+          duration_minutes:null,cup_count:servedCount,recovered_cup_count:recoveredCount,
+          completion_basis:"historical_recovery"});
+        continue;
+      }
       history.push({
         order_id: orderId,
         pos_id: branchId,
@@ -221,6 +239,7 @@ function buildOperationsReadModel({
         a.item_group.localeCompare(b.item_group)
       ),
     completed_orders: history,
+    recovered_history: recoveredHistory.sort((a,b)=>b.recovery_recorded_at.localeCompare(a.recovery_recorded_at) || a.order_id.localeCompare(b.order_id)),
     overdue_orders: [...new Map(
       queue.filter(x => x.severity !== "normal")
         .map(x => [x.order_id, x])

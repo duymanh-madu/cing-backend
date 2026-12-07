@@ -1,0 +1,24 @@
+"use strict";
+const test=require("node:test"), assert=require("node:assert/strict");
+const {buildOperationsReadModel}=require("../cingKdsOperationsReadModelV1");
+const {buildPerformanceReport}=require("../cingKdsPerformanceReportV1");
+const {createKdsOperationsBridgeV1}=require("../cingKdsOperationsBridgeV1");
+const branch={pos_parent:"BRAND-DQIR",pos_id:"109664"};
+const now="2026-12-07T10:00:00Z", started="2026-12-03T10:00:00Z", recorded="2026-12-07T09:00:00Z";
+const policy={...branch,warning_minutes:5,critical_minutes:10,enabled:true};
+const order=(id,cups)=>({id,...branch,tran_no:id,started_at:started,payment_verification:"verified",ingestion_status:"processed",conflict_status:"clear",cups});
+const recovered=(id="rec")=>({id,status:"served",served_at:null,recovery_recorded_at:recorded,item_name:"drink",item_group:"tea",version:1});
+const normal=(id="normal")=>({id,status:"served",served_at:"2026-12-03T10:04:00Z",version:1});
+const pending=(id="pending")=>({id,status:"pending",served_at:null,version:0});
+const read=orders=>buildOperationsReadModel({orders,now,warningMinutes:5,criticalMinutes:10});
+const report=(orders,extra={})=>buildPerformanceReport({orders,now,policies:[policy],...extra});
+const both=orders=>[read(orders),report(orders)];
+test("recovery history has no invented time or duration",()=>{const [a,b]=both([order("a",[recovered()])]);assert.equal(a.queue.length,0);assert.equal(a.completed_orders.length,0);for(const r of [a,b]){assert.equal(r.recovered_history.length,1);assert.equal(r.recovered_history[0].duration_minutes,null);assert.equal(Object.hasOwn(r.recovered_history[0],"completed_at"),false);assert.equal(r.recovered_history[0].recovery_recorded_at,"2026-12-07T09:00:00.000Z");}assert.equal(b.branches[0].avg_minutes,null);assert.equal(b.branches[0].completed_over_sla,0);});
+test("normal SLA sample unchanged with recovered order",()=>{const b=report([order("a",[recovered()]),order("b",[normal()])]);assert.equal(b.branches[0].completed_orders,1);assert.equal(b.branches[0].recovered_completed_orders,1);assert.equal(b.branches[0].total_completed_orders,2);assert.equal(b.branches[0].avg_minutes,4);assert.equal(b.branches[0].p95_minutes,4);assert.equal(b.completed_history.length,1);});
+test("mixed completed order excluded from timed SLA",()=>{const b=report([order("a",[normal(),recovered()])]);assert.equal(b.branches[0].completed_orders,0);assert.equal(b.recovered_history[0].cup_count,2);assert.equal(b.recovered_history[0].recovered_cup_count,1);});
+test("mixed active order retains exact queue and alerts",()=>{const [a,b]=both([order("a",[recovered(),pending()])]);assert.equal(a.queue.length,1);assert.equal(a.queue[0].cup_id,"pending");assert.equal(b.active_alert_candidates[0].remaining_cups,1);assert.equal(b.recovered_history.length,0);});
+test("duration filter cannot classify unknown duration",()=>assert.equal(report([order("a",[recovered()])],{durationMin:0}).recovered_history.length,0));
+for(const [name,cup] of [["missing evidence",{...recovered(),recovery_recorded_at:null}],["future evidence",{...recovered(),recovery_recorded_at:"2026-12-08T10:00:00Z"}],["before order",{...recovered(),recovery_recorded_at:"2026-12-02T10:00:00Z"}],["contradictory real time",{...recovered(),served_at:normal().served_at}],["active recovery marker",{...recovered(),status:"pending"}],["malformed evidence",{...recovered(),recovery_recorded_at:"bad"}]]) test(name+" fails closed",()=>{assert.throws(()=>read([order("a",[cup])]));assert.throws(()=>report([order("a",[cup])]));});
+async function bridge(canReport){const data={branch,sampled_at:now,policy,capabilities:{can_report:canReport,transitions_enabled:true},orders:[order("a",[recovered()])]};const h=createKdsOperationsBridgeV1({rpc:async()=>({data}),verifyToken:()=>({id:1}),clock:()=>now});let code,body;await h.snapshot({headers:{authorization:"Bearer test"},query:branch},{setHeader(){},status(v){code=v;return this;},json(v){body=v;}});assert.equal(code,200);return body;}
+test("bridge exposes separate history to report-authorized user",async()=>{const b=await bridge(true);assert.equal(b.history.length,0);assert.equal(b.recovered_history.length,1);assert.equal(b.bills.length,0);assert.equal(b.preparation.length,0);});
+test("bridge hides recovery history from ordinary admin",async()=>{const b=await bridge(false);assert.equal(b.recovered_history.length,0);assert.equal(b.performance.length,0);});

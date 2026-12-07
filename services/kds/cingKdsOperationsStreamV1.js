@@ -33,8 +33,8 @@ function createKdsOperationsStreamV1({snapshot,subscribe,schedule=setInterval,ca
     if(digest!==last){await write("snapshot",value);last=digest;}else await write("heartbeat",{healthy:true});
    }while(dirty&&!closed);
    }catch(error){if(!closed){
-    const code=/^KDS_OPS_(UNAUTHORIZED|FORBIDDEN|SOURCE_STALE|READ_DISABLED|POLICY_REQUIRED|SNAPSHOT_LIMIT)$/.test(error?.code||"")?error.code:"KDS_OPS_STREAM_UNAVAILABLE";
-    if(!res.headersSent)res.status(code==="KDS_OPS_UNAUTHORIZED"?401:code==="KDS_OPS_FORBIDDEN"?403:503).json({success:false,code});
+    const code=/^KDS_OPS_(UNAUTHORIZED|FORBIDDEN|SOURCE_STALE|RECOVERY_HOLD|READ_DISABLED|POLICY_REQUIRED|SNAPSHOT_LIMIT)$/.test(error?.code||"")?error.code:"KDS_OPS_STREAM_UNAVAILABLE";
+    if(!res.headersSent)res.status(code==="KDS_OPS_UNAUTHORIZED"?401:code==="KDS_OPS_FORBIDDEN"?403:code==="KDS_OPS_RECOVERY_HOLD"?423:503).json({success:false,code});
     else try{await write("hold",{code});}catch{}
     end();
    }}finally{busy=false;}
