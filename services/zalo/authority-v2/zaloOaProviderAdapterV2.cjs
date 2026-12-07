@@ -165,6 +165,8 @@ function createProviderAdapter({
     try {
       response = await http.request({
         ...config,
+        // OAuth route: IPv4 verified on Railway; do not retry ambiguous POSTs.
+        ...(config.url === OAUTH_URL ? { family: 4 } : {}),
         timeout: 12000,
         maxRedirects: 0,
         responseType: "text",
