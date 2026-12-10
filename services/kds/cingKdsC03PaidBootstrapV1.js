@@ -6,7 +6,17 @@ function createC03PaidProductionWorkerV1() {
   const axios=require("axios");
   const {createClient}=require("@supabase/supabase-js");
   const {createKdsFabiIpv4TransportV1}=require("./cingKdsFabiIpv4TransportV1");
-  const {createC03PaidSourceV1}=require("./cingKdsC03PaidSourceV1");
+  const variant=process.env.KDS_C04_COLLECTOR_VARIANT;
+  if(variant!==undefined && variant!=="h14" && variant!=="d2")
+    throw new Error("KDS_PAID_COLLECTOR_VARIANT_INVALID");
+  const {createC03PaidSourceV1}=variant==="d2"
+    ?require("./cingKdsC03PaidSourceD2ReviewV1")
+    :require("./cingKdsC03PaidSourceV1");
+  const recovery=process.env.KDS_C04_RECEIPT_RECOVERY_VARIANT;
+  if(recovery!==undefined && recovery!=="off" && recovery!=="i8h-review")
+    throw new Error("KDS_PAID_RECEIPT_VARIANT_INVALID");
+  if(recovery==="i8h-review" && variant!=="d2")
+    throw new Error("KDS_PAID_RECEIPT_VARIANT_REQUIRES_D2");
   const {createC03PaidWorkerV1}=require("./cingKdsC03PaidWorkerV1");
   for(const name of ["SUPABASE_URL","SUPABASE_SERVICE_ROLE_KEY","KDS_FABI_AUTHORIZATION","KDS_FABI_ACCESS_TOKEN"])
     if(!(process.env[name]||"").trim())throw new Error("KDS_PAID_CONFIGURATION_MISSING");
@@ -20,7 +30,16 @@ function createC03PaidProductionWorkerV1() {
     if(!data||typeof data!=="object")throw new Error("KDS_PAID_DATABASE_RECEIPT_INVALID");
     return data;
   };
-  return createC03PaidWorkerV1({rpc,collect,report:result=>{
+  // Review-only: requires the separately installed I4/I8H review SQL chain.
+  // OFF is exactly the existing H14/D2 RPC path.
+  const guardedRpc=recovery==="i8h-review"?require("./receipt-guard.cjs").createReceiptGuard({rpc,observe:async signal=>{
+    try {
+      const {data,error}=await client.rpc("cing_kds_receipt_observe_i8h_review_v1",{}).abortSignal(signal);
+      if(error)throw new Error("observe failed");
+      return data;
+    } catch (_) {throw Object.assign(new Error("Receipt observer failed"),{code:"KDS_PAID_RECEIPT_OBSERVER_FAILED"});}
+  }}):rpc;
+  return createC03PaidWorkerV1({rpc:guardedRpc,collect,report:result=>{
     if(result.status==="completed" && result.outcome==="committed" && (result.inserted_orders>0 || result.changed_orders>0))
       require("./cingKdsChangeEventsV1").notifyKdsChangedV1();
     console.log(JSON.stringify({component:"kds_c03_paid",...result}));

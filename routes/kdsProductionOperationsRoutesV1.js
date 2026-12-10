@@ -21,4 +21,8 @@ router.put("/policy", express.json({limit:"8kb"}), handlers.policy);
 router.get("/access/branches",handlers.accessBranches);
 router.get("/access",handlers.accessList);
 router.put("/access",express.json({limit:"8kb"}),handlers.accessSave);
+if(process.env.KDS_ADMIN_HEALTH_REVIEW_ENABLED === "1") {
+ const {createKdsAdminHealthReviewV1}=require("../services/kds/cingKdsAdminHealthReviewV1");
+ router.get("/control-center/health",createKdsAdminHealthReviewV1({rpc:(name,args)=>supabase.rpc(name,args).abortSignal(AbortSignal.timeout(5000)),verifyToken:token=>jwt.verify(token,JWT_SECRET)}));
+}
 module.exports = router;
