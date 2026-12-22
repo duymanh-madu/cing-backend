@@ -107,6 +107,8 @@ function createApp() {
    * =================================================
    */
 
+  require('../routes/walletPayos/payosRegistration.cjs').mountRegistration(app, express);
+
   app.use(
     express.json({
 
