@@ -4,6 +4,8 @@ const express =
 const router =
   express.Router();
 
+router.use(require('./financialDispatch.cjs'));
+
 const authController =
   require(
     "../controllers/auth/authController"

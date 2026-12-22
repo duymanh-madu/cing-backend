@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const { assertPayosRailUnavailable } = require("../services/payment/providers/payosAvailabilityV1");
 const express = require("express");
 const router = express.Router();
 
@@ -266,13 +267,9 @@ router.post(
 );
 
 
-router.post(
-
-  "/create",
-
-  authMiddleware,
-
-  async (req, res) => {
+// Explicit server-side composition only. The mounted route below stays disabled for payOS.
+function makeCheckoutCreateHandler({payosOrderSession=null}={}) {
+  return async (req, res) => {
 
     try {
 
@@ -313,10 +310,16 @@ router.post(
       }
 
 
-      const checkoutRequestId =
-        getCheckoutRequestId(
-          req
-        );
+      const isPayos = [payment_provider,payment_method].some(v=>String(v||"").trim().toLowerCase()==="payos");
+      if (isPayos) {
+        if (!payosOrderSession) assertPayosRailUnavailable(payment_provider,payment_method);
+        if (payment_provider!=="payos" || payment_method!=="payos") throw Object.assign(new Error("PAYOS_RAIL_MISMATCH"),{code:"PAYOS_RAIL_MISMATCH",statusCode:400});
+        if (typeof req.body.checkout_request_id!=="string" || !CHECKOUT_REQUEST_ID_PATTERN.test(req.body.checkout_request_id)) throw Object.assign(new Error("PAYOS_CHECKOUT_REQUEST_REQUIRED"),{code:"PAYOS_CHECKOUT_REQUEST_REQUIRED",statusCode:400});
+        if (req.body.voucher_code || req.body.voucherCode || req.body.voucher_id || req.body.voucherId) throw Object.assign(new Error("PAYOS_VOUCHER_UNSUPPORTED"),{code:"PAYOS_VOUCHER_UNSUPPORTED",statusCode:409});
+        await payosOrderSession.assertAvailable();
+      }
+
+      const checkoutRequestId = isPayos ? getCheckoutRequestId(req).toLowerCase() : getCheckoutRequestId(req);
 
 
       const canonicalDeliveryCandidateToken =
@@ -429,6 +432,9 @@ router.post(
           0;
 
 
+      if (isPayos && (isPointsOnly || !Number.isSafeInteger(validationResult.total_amount) || validationResult.total_amount<=0 || validationResult.voucher_discount!==0 || validationResult.validated_voucher || validationResult.manual_shipping_quote_required===true || !["pickup","delivery"].includes(canonicalOrderType))) {
+        throw Object.assign(new Error("PAYOS_CHECKOUT_REVIEW_REQUIRED"),{code:"PAYOS_CHECKOUT_REVIEW_REQUIRED",statusCode:409});
+      }
       const canonicalPaymentMethod =
         isPointsOnly
           ? "points"
@@ -575,7 +581,7 @@ if (
 
       const paymentResult =
 
-        await createPaymentSession({
+        await (isPayos ? payosOrderSession.createPaymentSession : createPaymentSession)({
 
           user_id:
             canonicalUserId,
@@ -599,6 +605,7 @@ if (
             checkoutFingerprint,
 
 cart_snapshot: {
+            ...(isPayos ? {voucher_discount: validationResult.voucher_discount} : {}),
 
             user_id:
               canonicalUserId,
@@ -905,7 +912,7 @@ if (
       });
 
     } catch (error) {
-      console.error(
+      if (!payosOrderSession) console.error(
         "checkout create error:",
         error.message
       );
@@ -938,8 +945,10 @@ if (
           responseBody
         );
     }
-  }
-);
+  };
+}
+router.post("/create", authMiddleware, makeCheckoutCreateHandler());
+router.makeCheckoutCreateHandler = makeCheckoutCreateHandler;
 
 /**
  * ============================================
@@ -947,5 +956,17 @@ if (
  * ============================================
  */
 
+// Staged read-only status endpoint; default remains disabled.
+const {makePayosStatusHandler}=require("../implementation/payosV1/customerStatus");
+function payosOnly(action){
+  return (req,res)=>{
+    const service=req.app?.locals?.payosOrder;
+    if(!service)return res.status(503).json({success:false});
+    return service[action](req,res);
+  };
+}
+router.post("/payos/session",payosOnly("create"));
+router.get("/payos/status",payosOnly("status"));
+router.makePayosStatusHandler=makePayosStatusHandler;
 module.exports =
   router;

@@ -66,6 +66,16 @@ const {
  */
 
 const app = createApp();
+const {createWalletPayosLifecycle} = require("./routes/walletPayos/runtimeLifecycle.cjs");
+const walletLifecycle = createWalletPayosLifecycle({
+  app,
+  onError: code => logger.error(code)
+});
+// No environment override until durable identity and database grants are approved.
+const {createFinancialRuntimeBootstrap} = require("./implementation/payosV1/financialRuntimeBootstrap.cjs");
+const financialRuntime = createFinancialRuntimeBootstrap({
+  walletLifecycle
+});
 
 
 // Zalo OA domain verification — file phải accessible ở ROOT path
@@ -159,6 +169,7 @@ app.get(
 
       payment: true,
 
+      walletPayos: walletLifecycle.snapshot(),
       uptime:
         process.uptime(),
 
@@ -271,6 +282,9 @@ async function startServer() {
     await startupValidation();
 
     validateEnv();
+
+    // Default OFF. No environment-based release authorization.
+    await financialRuntime.prepare();
 
     logger.info(
       "Startup validation completed"
@@ -813,9 +827,16 @@ async function shutdown(
      * ============================================
      */
 
+    walletLifecycle.pauseIntake();
     server.close(
       async () => {
 
+        try {
+          await financialRuntime.close();
+        } catch {
+          logger.error("WALLET_DRAIN_FAILED");
+          return; // Existing forced shutdown deadline still applies.
+        }
         await oaDrain;
 
         logger.info(

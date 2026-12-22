@@ -184,6 +184,9 @@ router.use(
   require("./paymentRoutes")
 );
 
+// Dedicated payOS endpoints. Existing Wallet and checkout routers remain unchanged.
+router.use(require("./walletPayos/mount"));
+
 router.use(
   "/wallet",
   require("./walletRoutes")

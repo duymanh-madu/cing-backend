@@ -69,6 +69,8 @@ async function loginWithZalo(
           req.body,
       });
 
+    await req.app?.locals?.financialLifecycleEvent?.(req, "switch", result.customer?.id);
+
     return res.json({
 
       success: true,
@@ -261,6 +263,8 @@ async function openSession(
         null,
     });
 
+    await req.app?.locals?.financialLifecycleEvent?.(req, "switch", req.customer?.id);
+
     const evaluation =
       await authService
         .evaluateAuthenticatedSessionEntry({
@@ -445,6 +449,8 @@ async function recoverDeviceReauth(
       });
     }
 
+    await req.app?.locals?.financialLifecycleEvent?.(req, "switch", result.customer?.id);
+
     return res.json({
       success: true,
       data: {
@@ -478,6 +484,8 @@ async function logout(
 ) {
 
   try {
+
+    await req.app?.locals?.financialLifecycleEvent?.(req, "end", req.customer?.id);
 
     await deviceReauthService
       .revokeCustomer({
