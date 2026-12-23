@@ -29,12 +29,15 @@ function railwayDependencies({env=process.env,scope,authenticateAdmin,onError,he
     identityOrigin!=='https://game.madu.com.vn'||typeof shellOrigin!=='string'||!/^https:\/\/[a-z0-9.-]+$/.test(shellOrigin)||
     new URL(shellOrigin).origin!==shellOrigin||![authenticateAdmin,onError,health,alert].every(f=>typeof f==='function'))
    throw Error('RAILWAY_FINANCIAL_CONFIG');
+ const approvedBankBin=env.PAYOS_APPROVED_BANK_BIN;
+ if(typeof approvedBankBin!=='string'||approvedBankBin.length!==6||!/^[0-9]{6}$/.test(approvedBankBin))
+   throw Error('BANK_BIN_HOLD');
  const appId=env.ZALO_APP_ID;
  const fetchImpl=createIdentityTransport({origin:identityOrigin,key:env.MADU_PAYOS_IDENTITY_KEY});
  return Object.freeze({scope,authenticateAdmin,onError,health,alert,
    fetchImpl:globalThis.fetch,
    credentials:Object.freeze({clientId:env.PAYOS_CLIENT_ID,apiKey:env.PAYOS_API_KEY,checksumKey:env.PAYOS_CHECKSUM_KEY}),
    provider:Object.freeze({appId,secret:env.ZALO_APP_SECRET,fetchImpl}),
-   popup:Object.freeze({appId,shellOrigin,method:'BANK'})});
+   popup:Object.freeze({appId,shellOrigin,approvedBankBin,method:'BANK'})});
 }
 module.exports={createIdentityTransport,railwayDependencies};
