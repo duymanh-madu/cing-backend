@@ -152,6 +152,12 @@ function createFinancialRuntimeBootstrap({
 
   return Object.freeze({
     prepare,
+    async prepareRailway({enabled=false,config,poolConfig}={}) {
+      if(enabled!==true)return null;
+      const {railwayDependencies}=require('./railwayDependencies.cjs');
+      const dependencies=railwayDependencies(config);
+      return prepare({enabled:true,poolConfig,dependencies});
+    },
     close,
     snapshot
   });
